@@ -1,0 +1,8 @@
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+sdkconfig.ci
+.dependencies
+.vscode/
+compile_commands.json

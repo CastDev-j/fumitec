@@ -1,0 +1,630 @@
+/*
+ * FumiTec - Firmware ESP-IDF v6.1
+ *
+ * Prototipo de fumigacion automatizada:
+ *   - Punto de acceso WiFi propio (SSID FumiTec)
+ *   - Servidor WebSocket en el puerto CONFIG_FUMITEC_WS_PORT
+ *   - Control de 2 bombas via modulo rele optoacoplado (logica invertida)
+ *   - Temporizacion por canal, paro de emergencia y telemetria (RSSI)
+ */
+
+#include <stdio.h>
+#include <string.h>
+#include <stdbool.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+
+#include "esp_wifi.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_netif_ip_addr.h"
+#include "esp_http_server.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "esp_flash.h"
+#include "nvs_flash.h"
+#include "driver/gpio.h"
+
+#include "cJSON.h"
+#include "lwip/ip4_addr.h"
+
+#include "sched.h"
+
+#include "sdkconfig.h"
+
+#define TAG "FumiTec"
+
+#define WS_MAX_CLIENTS   8
+#define WS_FRAME_MAX     1024
+
+#define GPIO_BOMBA_1     CONFIG_FUMITEC_GPIO_BOMBA_1
+#define GPIO_BOMBA_2     CONFIG_FUMITEC_GPIO_BOMBA_2
+#define GPIO_LED_STATUS  CONFIG_FUMITEC_GPIO_LED_STATUS
+
+#ifdef CONFIG_FUMITEC_RELAY_ACTIVE_HIGH
+#define RELAY_ACTIVE_HIGH 1
+#else
+#define RELAY_ACTIVE_HIGH 0
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Estado global del sistema                                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    bool    on;              /* rele fisicamente activo */
+    bool    timed;           /* encendido por temporizador */
+    int64_t end_us;          /* instante (us) en que debe apagarse */
+    int     total_s;         /* duracion programada */
+} bomba_t;
+
+static bomba_t s_bomba[2];
+
+static bool      s_emergency = false;
+static SemaphoreHandle_t s_cli_mutex = NULL;
+static httpd_handle_t s_server = NULL;
+
+static int  s_clients[WS_MAX_CLIENTS];
+static int  s_clients_used = 0;
+
+static char s_ap_ip[16]   = "0.0.0.0";
+static char s_sta_ip[16]  = "0.0.0.0";
+static char s_ap_ssid[32] = "FumiTec";
+
+/* ------------------------------------------------------------------ */
+/* GPIO                                                                 */
+/* ------------------------------------------------------------------ */
+
+static bool pump_off_level(void)
+{
+    /* Modulos rele optoacoplados de 5V comunes: activarse con LOW. */
+    return RELAY_ACTIVE_HIGH ? false : true;
+}
+
+static void gpio_setup(void)
+{
+    const int pins[3] = { GPIO_BOMBA_1, GPIO_BOMBA_2, GPIO_LED_STATUS };
+    for (int i = 0; i < 3; i++) {
+        gpio_reset_pin(pins[i]);
+        gpio_set_direction(pins[i], GPIO_MODE_OUTPUT);
+        gpio_set_level(pins[i], pump_off_level()); /* rele en OFF; LED apagado */
+    }
+    ESP_LOGI(TAG, "GPIO listos: B1=%d B2=%d LED=%d", GPIO_BOMBA_1, GPIO_BOMBA_2, GPIO_LED_STATUS);
+}
+
+static void pump_set(int ch, bool on)
+{
+    if (ch < 0 || ch > 1) return;
+    s_bomba[ch].on = on;
+    int lvl = RELAY_ACTIVE_HIGH ? (on ? 1 : 0) : (on ? 0 : 1);
+    gpio_set_level(ch == 0 ? GPIO_BOMBA_1 : GPIO_BOMBA_2, lvl);
+}
+
+static void led_blink(void)
+{
+    gpio_set_level(GPIO_LED_STATUS, 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Clientes WebSocket                                                 */
+/* ------------------------------------------------------------------ */
+
+static void ws_add_client(int fd)
+{
+    xSemaphoreTake(s_cli_mutex, portMAX_DELAY);
+    for (int i = 0; i < WS_MAX_CLIENTS; i++) {
+        if (!s_clients[i]) {
+            s_clients[i] = fd;
+            s_clients_used++;
+            ESP_LOGI(TAG, "Cliente WS conectado (fd=%d, total=%d)", fd, s_clients_used);
+            break;
+        }
+    }
+    xSemaphoreGive(s_cli_mutex);
+}
+
+static void ws_remove_client(int fd)
+{
+    xSemaphoreTake(s_cli_mutex, portMAX_DELAY);
+    for (int i = 0; i < WS_MAX_CLIENTS; i++) {
+        if (s_clients[i] == fd) {
+            s_clients[i] = 0;
+            if (s_clients_used > 0) s_clients_used--;
+            ESP_LOGI(TAG, "Cliente WS desconectado (fd=%d, total=%d)", fd, s_clients_used);
+            break;
+        }
+    }
+    xSemaphoreGive(s_cli_mutex);
+}
+
+static void ws_broadcast(const char *json)
+{
+    httpd_ws_frame_t frame = {
+        .final = true,
+        .fragmented = false,
+        .type = HTTPD_WS_TYPE_TEXT,
+        .payload = (uint8_t *)json,
+        .len = strlen(json),
+    };
+
+    xSemaphoreTake(s_cli_mutex, portMAX_DELAY);
+    for (int i = 0; i < WS_MAX_CLIENTS; i++) {
+        if (!s_clients[i]) continue;
+        esp_err_t err = httpd_ws_send_data_async(s_server, s_clients[i], &frame, NULL, NULL);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Falla al enviar a fd=%d (%s)", s_clients[i], esp_err_to_name(err));
+        }
+    }
+    xSemaphoreGive(s_cli_mutex);
+}
+
+/* ------------------------------------------------------------------ */
+/* Telemetria                                                         */
+/* ------------------------------------------------------------------ */
+
+static void get_rssi(int *rssi_out, int *stations)
+{
+    int rssi = -100;
+    int st = 0;
+
+    if (CONFIG_FUMITEC_STA_SSID[0] != '\0') {
+        wifi_ap_record_t ap_info;
+        if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+            rssi = ap_info.rssi;
+        }
+    }
+
+    wifi_sta_list_t sta_list;
+    memset(&sta_list, 0, sizeof(sta_list));
+    if (esp_wifi_ap_get_sta_list(&sta_list) == ESP_OK) {
+        st = sta_list.num;
+        for (int i = 0; i < sta_list.num; i++) {
+            if (sta_list.sta[i].rssi > rssi) rssi = sta_list.sta[i].rssi;
+        }
+    }
+
+    if (st == 0 && rssi == -100) rssi = -127; /* sin clientes conectados */
+    *rssi_out = rssi;
+    *stations = st;
+}
+
+static const char *wifi_mode_str(void)
+{
+    wifi_mode_t mode;
+    if (esp_wifi_get_mode(&mode) == ESP_OK) {
+        if (mode == WIFI_MODE_AP)  return "AP";
+        if (mode == WIFI_MODE_STA) return "STA";
+        if (mode == WIFI_MODE_APSTA) return "AP+STA";
+    }
+    return "?";
+}
+
+static char *build_state_json(void)
+{
+    int rssi, stations;
+    get_rssi(&rssi, &stations);
+
+    int64_t now = esp_timer_get_time();
+
+    int t1_rem = 0, t2_rem = 0;
+    if (s_bomba[0].timed) { t1_rem = (int)((s_bomba[0].end_us - now) / 1000000); if (t1_rem < 0) t1_rem = 0; }
+    if (s_bomba[1].timed) { t2_rem = (int)((s_bomba[1].end_us - now) / 1000000); if (t2_rem < 0) t2_rem = 0; }
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "state");
+    cJSON_AddBoolToObject(root,  "ch1", s_bomba[0].on);
+    cJSON_AddBoolToObject(root,  "ch2", s_bomba[1].on);
+    cJSON_AddNumberToObject(root, "timer1_rem", t1_rem);
+    cJSON_AddNumberToObject(root, "timer2_rem", t2_rem);
+    cJSON_AddNumberToObject(root, "timer1_total", s_bomba[0].total_s);
+    cJSON_AddNumberToObject(root, "timer2_total", s_bomba[1].total_s);
+    cJSON_AddBoolToObject(root, "timed1", s_bomba[0].timed);
+    cJSON_AddBoolToObject(root, "timed2", s_bomba[1].timed);
+    cJSON_AddBoolToObject(root, "emergency", s_emergency);
+    cJSON_AddStringToObject(root, "mode", wifi_mode_str());
+    cJSON_AddStringToObject(root, "ssid", s_ap_ssid);
+    cJSON_AddStringToObject(root, "ap_ip", s_ap_ip);
+    cJSON_AddStringToObject(root, "sta_ip", s_sta_ip);
+    cJSON_AddNumberToObject(root, "rssi", rssi);
+    cJSON_AddNumberToObject(root, "station_count", stations);
+    cJSON_AddNumberToObject(root, "uptime_s", esp_timer_get_time() / 1000000);
+    cJSON_AddNumberToObject(root, "heap", esp_get_free_heap_size());
+    cJSON_AddBoolToObject(root, "synced", sched_time_known());
+    cJSON_AddNumberToObject(root, "weekday", sched_weekday());
+    cJSON_AddNumberToObject(root, "hhmm", sched_hhmm());
+
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return out; /* liberar con free() */
+}
+
+/* ------------------------------------------------------------------ */
+/* Comandos                                                           */
+/* ------------------------------------------------------------------ */
+
+static void start_timer(int ch, int seconds)
+{
+    if (seconds <= 0) return;
+    s_bomba[ch].end_us = esp_timer_get_time() + (int64_t)seconds * 1000000LL;
+    s_bomba[ch].total_s = seconds;
+    s_bomba[ch].timed = true;
+    pump_set(ch, true);
+    ESP_LOGI(TAG, "Bomba %d temporizada %d s", ch + 1, seconds);
+}
+
+static void stop_channel(int ch)
+{
+    if (ch < 0 || ch > 1) return;
+    s_bomba[ch].timed = false;
+    s_bomba[ch].end_us = 0;
+    s_bomba[ch].total_s = 0;
+    pump_set(ch, false);
+    ESP_LOGI(TAG, "Bomba %d apagada", ch + 1);
+}
+
+static void emergency_stop(void)
+{
+    s_emergency = true;
+    for (int ch = 0; ch < 2; ch++) stop_channel(ch);
+    ESP_LOGW(TAG, "PARO DE EMERGENCIA activado");
+}
+
+static void handle_command(const cJSON *root)
+{
+    const cJSON *t = cJSON_GetObjectItem(root, "type");
+    if (!cJSON_IsString(t)) return;
+    const char *type = t->valuestring;
+
+    if (strcmp(type, "ping") == 0) {
+        return; /* el broadcast de estado ya responde */
+    }
+
+    if (strcmp(type, "stop") == 0) {
+        emergency_stop();
+        return;
+    }
+
+    if (strcmp(type, "command") == 0) {
+        const cJSON *c = cJSON_GetObjectItem(root, "channel");
+        const cJSON *a = cJSON_GetObjectItem(root, "action");
+        if (!cJSON_IsNumber(c)) return;
+        int ch = (int)c->valueint - 1;
+        if (ch != 0 && ch != 1) return;
+
+        s_emergency = false;
+
+        if (cJSON_IsString(a) && strcmp(a->valuestring, "on") == 0) {
+            stop_channel(ch);
+            pump_set(ch, true); /* encendido manual */
+            ESP_LOGI(TAG, "Bomba %d ENCENDIDA manual", ch + 1);
+        } else if (cJSON_IsString(a) && strcmp(a->valuestring, "off") == 0) {
+            stop_channel(ch);
+        }
+        return;
+    }
+
+    if (strcmp(type, "timer") == 0) {
+        const cJSON *c = cJSON_GetObjectItem(root, "channel");
+        const cJSON *d = cJSON_GetObjectItem(root, "duration");
+        if (!cJSON_IsNumber(c) || !cJSON_IsNumber(d)) return;
+        int ch = (int)c->valueint - 1;
+        if (ch != 0 && ch != 1) return;
+
+        s_emergency = false;
+        start_timer(ch, (int)d->valueint);
+        return;
+    }
+
+    if (strcmp(type, "sync") == 0) {
+        const cJSON *e = cJSON_GetObjectItem(root, "epoch");
+        const cJSON *tz = cJSON_GetObjectItem(root, "tz_offset");
+        if (!cJSON_IsNumber(e)) return;
+        int16_t tzoff = cJSON_IsNumber(tz) ? (int16_t)tz->valueint : 0;
+        sched_set_time((uint32_t)e->valueint, tzoff);
+        return;
+    }
+
+    if (strcmp(type, "schedule-list") == 0) {
+        char *sched_json = sched_export_json();
+        if (sched_json) {
+            ws_broadcast(sched_json);
+            free(sched_json);
+        }
+        return;
+    }
+
+    if (strcmp(type, "schedule-set") == 0 || strcmp(type, "schedule-del") == 0) {
+        const cJSON *si = cJSON_GetObjectItem(root, "slot");
+        if (!cJSON_IsNumber(si)) return;
+        int idx = (int)si->valueint;
+
+        if (strcmp(type, "schedule-del") == 0) {
+            sched_clear_slot(idx);
+        } else {
+            sched_slot_t s = {0};
+            const cJSON *en = cJSON_GetObjectItem(root, "enable");
+            const cJSON *wd = cJSON_GetObjectItem(root, "weekdays");
+            const cJSON *hr = cJSON_GetObjectItem(root, "hour");
+            const cJSON *mn = cJSON_GetObjectItem(root, "minute");
+            const cJSON *du = cJSON_GetObjectItem(root, "duration");
+            const cJSON *ch = cJSON_GetObjectItem(root, "channel");
+            if (!cJSON_IsNumber(wd) || !cJSON_IsNumber(hr) || !cJSON_IsNumber(mn) || !cJSON_IsNumber(du)) return;
+            s.active       = cJSON_IsBool(en) ? cJSON_IsTrue(en) : true;
+            s.weekday_mask = (uint8_t)(int)wd->valueint;
+            s.hour         = (uint8_t)(int)hr->valueint;
+            s.minute       = (uint8_t)(int)mn->valueint;
+            s.duration     = (uint16_t)(int)du->valueint;
+            s.channel      = cJSON_IsNumber(ch) ? (uint8_t)((int)ch->valueint - 1) : 0;
+            sched_set_slot(idx, &s);
+        }
+
+        char *sched_json = sched_export_json();
+        if (sched_json) {
+            ws_broadcast(sched_json);
+            free(sched_json);
+        }
+        return;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Handler WebSocket                                                  */
+/* ------------------------------------------------------------------ */
+
+static esp_err_t ws_handler(httpd_req_t *req)
+{
+    if (req->method == HTTP_GET) {
+        int fd = httpd_req_to_sockfd(req);
+        if (fd >= 0) ws_add_client(fd);
+        return ESP_OK; /* handshake completado */
+    }
+
+    httpd_ws_frame_t ws_pkt = {0};
+    uint8_t *buf = calloc(1, WS_FRAME_MAX);
+    if (!buf) return ESP_ERR_NO_MEM;
+
+    ws_pkt.payload = buf;
+    ws_pkt.type = HTTPD_WS_TYPE_BINARY;
+    ws_pkt.len = WS_FRAME_MAX;
+
+    esp_err_t ret = httpd_ws_recv_frame(req, &ws_pkt, WS_FRAME_MAX);
+    if (ret != ESP_OK) {
+        ESP_LOGI(TAG, "recv error %s; cerrando", esp_err_to_name(ret));
+        ws_remove_client(httpd_req_to_sockfd(req));
+        free(buf);
+        return ret;
+    }
+    if (ws_pkt.len == 0) {
+        free(buf);
+        return ESP_OK;
+    }
+
+    /* Recibir posibles tramas fragmentadas */
+    while (ws_pkt.fragmented) {
+        httpd_ws_frame_t extra = {0};
+        extra.type = HTTPD_WS_TYPE_CONTINUE;
+        extra.payload = (uint8_t *)calloc(1, WS_FRAME_MAX);
+        if (!extra.payload) { free(buf); return ESP_ERR_NO_MEM; }
+        extra.len = WS_FRAME_MAX;
+        ret = httpd_ws_recv_frame(req, &extra, WS_FRAME_MAX);
+        if (ret != ESP_OK) {
+            free(extra.payload); free(buf);
+            return ret;
+        }
+        if ((extra.len) && ((extra.len) + ws_pkt.len) > WS_FRAME_MAX) {
+            /* comando demasiado grande, ignorar */
+            free(buf);
+            free(extra.payload);
+            return ESP_ERR_INVALID_ARG;
+        }
+        if ((extra.len) > 0) {
+            memcpy(buf + ws_pkt.len, extra.payload, extra.len);
+            ws_pkt.len += extra.len;
+        }
+        free(extra.payload);
+    }
+
+    if (ws_pkt.type == HTTPD_WS_TYPE_TEXT) {
+        buf[ws_pkt.len < WS_FRAME_MAX ? ws_pkt.len : WS_FRAME_MAX - 1] = '\0';
+        ESP_LOGD(TAG, "WS RX: %.*s", (int)ws_pkt.len, buf);
+
+        cJSON *root = cJSON_Parse((const char *)buf);
+        if (root) {
+            handle_command(root);
+            cJSON_Delete(root);
+
+            char *state = build_state_json();
+            if (state) {
+                ws_broadcast(state);
+                free(state);
+            }
+        } else {
+            ESP_LOGW(TAG, "JSON invalido");
+        }
+        led_blink();
+    } else if (ws_pkt.type == HTTPD_WS_TYPE_PING) {
+        httpd_ws_frame_t pong = {
+            .final = true,
+            .fragmented = false,
+            .type = HTTPD_WS_TYPE_PONG,
+        };
+        httpd_ws_send_frame(req, &pong);
+    } else if (ws_pkt.type == HTTPD_WS_TYPE_CLOSE) {
+        ESP_LOGI(TAG, "Cliente cerro conexion");
+        ws_remove_client(httpd_req_to_sockfd(req));
+    }
+
+    free(buf);
+    return ESP_OK;
+}
+
+static void start_ws_server(void)
+{
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.server_port = CONFIG_FUMITEC_WS_PORT;
+    config.stack_size = 16384;
+    config.max_uri_handlers = 8;
+    config.lru_purge_enable = true;
+
+    if (httpd_start(&s_server, &config) != ESP_OK) {
+        ESP_LOGE(TAG, "Error iniciando servidor HTTP/WS");
+        return;
+    }
+
+    httpd_uri_t ws = {
+        .uri = "/ws",
+        .method = HTTP_GET,
+        .handler = ws_handler,
+        .is_websocket = true,
+        .handle_ws_control_frames = true,
+        .user_ctx = NULL,
+    };
+    httpd_register_uri_handler(s_server, &ws);
+    ESP_LOGI(TAG, "Servidor WebSocket en ws://%s:%d/ws", s_ap_ip, CONFIG_FUMITEC_WS_PORT);
+}
+
+/* ------------------------------------------------------------------ */
+/* Tarea de estado y temporizadores                                   */
+/* ------------------------------------------------------------------ */
+
+static void state_task(void *arg)
+{
+    int64_t last_broadcast = 0;
+    int64_t last_sched_check = 0;
+
+    while (1) {
+        int64_t now = esp_timer_get_time();
+
+        /* apagar bombas cuyos temporizadores vencieron */
+        for (int ch = 0; ch < 2; ch++) {
+            if (s_bomba[ch].timed && now >= s_bomba[ch].end_us) {
+                ESP_LOGI(TAG, "Bomba %d: tiempo cumplido, apagando", ch + 1);
+                s_bomba[ch].timed = false;
+                s_bomba[ch].total_s = 0;
+                pump_set(ch, false);
+            }
+        }
+
+        /* programador: evaluar una vez por segundo */
+        if (now - last_sched_check >= 1000000) {
+            last_sched_check = now;
+            if (!s_emergency) {
+                sched_evaluate(start_timer);
+            }
+        }
+
+        if (now - last_broadcast >= 500000) { /* cada 500 ms */
+            last_broadcast = now;
+            char *state = build_state_json();
+            if (state) {
+                ws_broadcast(state);
+                free(state);
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* WiFi                                                                */
+/* ------------------------------------------------------------------ */
+
+static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
+        strncpy(s_sta_ip, esp_ip4addr_ntoa(&e->ip_info.ip, s_sta_ip, sizeof(s_sta_ip)), 15);
+        ESP_LOGI(TAG, "AP+STA OK: IP STA = %s", s_sta_ip);
+    }
+}
+
+static void wifi_setup(void)
+{
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+    esp_netif_t *ap_netif = esp_netif_create_default_wifi_ap();
+
+    bool sta_enabled = CONFIG_FUMITEC_STA_SSID[0] != '\0';
+    if (sta_enabled) {
+        esp_netif_create_default_wifi_sta();
+    }
+
+    wifi_init_config_t wifi_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&wifi_cfg));
+
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL));
+
+    wifi_config_t config = {0};
+
+    /* Punto de acceso FumiTec */
+    bool open = strlen(CONFIG_FUMITEC_AP_PASSWORD) < 8;
+    strncpy((char *)config.ap.ssid, CONFIG_FUMITEC_AP_SSID, sizeof(config.ap.ssid) - 1);
+    if (!open) strncpy((char *)config.ap.password, CONFIG_FUMITEC_AP_PASSWORD, sizeof(config.ap.password) - 1);
+    config.ap.ssid_len = strlen(CONFIG_FUMITEC_AP_SSID);
+    config.ap.channel = CONFIG_FUMITEC_AP_CHANNEL;
+    config.ap.authmode = open ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
+    config.ap.max_connection = CONFIG_FUMITEC_AP_MAX_CONN;
+
+    wifi_mode_t mode = WIFI_MODE_AP;
+
+    if (sta_enabled) {
+        strncpy((char *)config.sta.ssid, CONFIG_FUMITEC_STA_SSID, sizeof(config.sta.ssid) - 1);
+        strncpy((char *)config.sta.password, CONFIG_FUMITEC_STA_PASSWORD, sizeof(config.sta.password) - 1);
+        config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+        config.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+        mode = WIFI_MODE_APSTA;
+    }
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(mode));
+    ESP_ERROR_CHECK(esp_wifi_set_config(open ? WIFI_IF_AP : WIFI_IF_AP, &config));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    /* Obtener IP del AP */
+    esp_netif_ip_info_t ip_info;
+    if (esp_netif_get_ip_info(ap_netif, &ip_info) == ESP_OK) {
+        strncpy(s_ap_ip, esp_ip4addr_ntoa(&ip_info.ip, s_ap_ip, sizeof(s_ap_ip)), 15);
+    }
+    strncpy(s_ap_ssid, CONFIG_FUMITEC_AP_SSID, 31);
+
+    ESP_LOGI(TAG, "WiFi lista: AP '%s' en %s (modo %s)", s_ap_ssid, s_ap_ip, wifi_mode_str());
+}
+
+/* ------------------------------------------------------------------ */
+/* Main                                                                */
+/* ------------------------------------------------------------------ */
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "FumiTec v1.0 - Prototipo de fumigacion automatizada");
+    ESP_LOGI(TAG, "Integrantes: Angel G., Sugey G., Andres C., Lazaro R., Owen H.");
+
+    /* NVS (necesario para WiFi) */
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
+
+    gpio_setup();
+
+    sched_init();
+
+    s_cli_mutex = xSemaphoreCreateMutex();
+    if (!s_cli_mutex) {
+        ESP_LOGE(TAG, "No se pudo crear mutex");
+        return;
+    }
+
+    wifi_setup();
+    start_ws_server();
+
+    xTaskCreatePinnedToCore(state_task, "state", 8192, NULL, 5, NULL, 1);
+    ESP_LOGI(TAG, "Sistema iniciado. Conectate a la red '%s' y abre ws://%s:%d/ws",
+             s_ap_ssid, s_ap_ip, CONFIG_FUMITEC_WS_PORT);
+}

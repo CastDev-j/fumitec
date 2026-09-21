@@ -1,0 +1,54 @@
+menu "FumiTec"
+
+    config FUMITEC_AP_SSID
+        string "SSID del punto de acceso"
+        default "FumiTec"
+
+    config FUMITEC_AP_PASSWORD
+        string "Contrasena del punto de acceso (min 8 caracteres)"
+        default "fumitec123"
+
+    config FUMITEC_AP_CHANNEL
+        int "Canal WiFi del punto de acceso"
+        default 1
+        range 1 13
+
+    config FUMITEC_AP_MAX_CONN
+        int "Maximo de conexiones al punto de acceso"
+        default 5
+        range 1 10
+
+    config FUMITEC_WS_PORT
+        int "Puerto del servidor WebSocket"
+        default 8080
+        range 1024 65535
+
+    config FUMITEC_GPIO_BOMBA_1
+        int "GPIO de la bomba 1 (IN1 del rele)"
+        default 26
+
+    config FUMITEC_GPIO_BOMBA_2
+        int "GPIO de la bomba 2 (IN2 del rele)"
+        default 27
+
+    config FUMITEC_GPIO_LED_STATUS
+        int "GPIO del LED indicador de estado"
+        default 2
+
+    config FUMITEC_RELAY_ACTIVE_HIGH
+        bool "Los relevadores se activan en ALTO (solo si quitaste el modo activo-bajo del modulo)"
+        default n
+        help
+            La mayoria de modulos rele optoacoplados de 5V (comun) se activan en BAJO
+            (nueva conexion -> salida activa = LOW). Deja esto desactivado a menos que
+            tu rele funcione con logica positiva.
+
+    config FUMITEC_STA_SSID
+        string "SSID de la red WiFi a la cual tambien conectarse (vacio = solo AP)"
+        default ""
+
+    config FUMITEC_STA_PASSWORD
+        string "Contrasena de la red WiFi cliente"
+        default ""
+
+endmenu
