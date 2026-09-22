@@ -13,7 +13,7 @@ typedef struct {
     uint8_t  hour;
     uint8_t  minute;
     uint16_t duration;   /* segundos de rociado */
-    uint8_t  channel;    /* 0 = bomba 1, 1 = bomba 2 */
+    uint8_t  channel;    /* 0 = bomba 1, 1 = bomba 2, 2 = ambas */
     uint32_t last_day;   /* dia local del ultimo disparo (interno) */
 } sched_slot_t;
 

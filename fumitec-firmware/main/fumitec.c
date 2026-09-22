@@ -9,6 +9,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
 
@@ -32,6 +33,7 @@
 #include "lwip/ip4_addr.h"
 
 #include "sched.h"
+#include "ble_gatt.h"
 
 #include "sdkconfig.h"
 
@@ -73,6 +75,17 @@ static int  s_clients_used = 0;
 static char s_ap_ip[16]   = "0.0.0.0";
 static char s_sta_ip[16]  = "0.0.0.0";
 static char s_ap_ssid[32] = "FumiTec";
+
+/* Credenciales STA persistentes en NVS (provisioning por BLE) */
+static char s_sta_ssid[32] = "";
+static char s_sta_pass[64] = "";
+static bool s_sta_enabled  = false;
+
+static bool s_wifi_scan_requested = false;
+static bool s_wifi_scanning       = false;
+
+static void sta_config_save(const char *ssid, const char *password);
+static void sta_config_load(void);
 
 /* ------------------------------------------------------------------ */
 /* GPIO                                                                 */
@@ -159,6 +172,9 @@ static void ws_broadcast(const char *json)
         }
     }
     xSemaphoreGive(s_cli_mutex);
+
+    /* Replicar el mismo JSON por BLE a los clientes suscritos */
+    ble_gatt_send(json);
 }
 
 /* ------------------------------------------------------------------ */
@@ -170,7 +186,7 @@ static void get_rssi(int *rssi_out, int *stations)
     int rssi = -100;
     int st = 0;
 
-    if (CONFIG_FUMITEC_STA_SSID[0] != '\0') {
+    if (s_sta_enabled) {
         wifi_ap_record_t ap_info;
         if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
             rssi = ap_info.rssi;
@@ -235,6 +251,11 @@ static char *build_state_json(void)
     cJSON_AddBoolToObject(root, "synced", sched_time_known());
     cJSON_AddNumberToObject(root, "weekday", sched_weekday());
     cJSON_AddNumberToObject(root, "hhmm", sched_hhmm());
+
+    wifi_ap_record_t sta_ap;
+    bool sta_up = s_sta_enabled && esp_wifi_sta_get_ap_info(&sta_ap) == ESP_OK;
+    cJSON_AddStringToObject(root, "sta_ssid", s_sta_enabled ? s_sta_ssid : "");
+    cJSON_AddBoolToObject(root, "sta_connected", sta_up);
 
     char *out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -367,6 +388,52 @@ static void handle_command(const cJSON *root)
             free(sched_json);
         }
         return;
+    }
+
+    if (strcmp(type, "wifi-scan") == 0) {
+        s_wifi_scan_requested = true;
+        return;
+    }
+
+    if (strcmp(type, "wifi-set") == 0) {
+        const cJSON *sw = cJSON_GetObjectItem(root, "ssid");
+        if (!cJSON_IsString(sw) || strlen(sw->valuestring) == 0) return;
+        const cJSON *pw = cJSON_GetObjectItem(root, "password");
+        const char *pass = cJSON_IsString(pw) ? pw->valuestring : "";
+
+        sta_config_save(sw->valuestring, pass);
+        strncpy(s_sta_ssid, sw->valuestring, sizeof(s_sta_ssid) - 1);
+        snprintf(s_sta_pass, sizeof(s_sta_pass), "%s", pass);
+        s_sta_enabled = true;
+
+        wifi_mode_t mode;
+        if (esp_wifi_get_mode(&mode) == ESP_OK && mode == WIFI_MODE_AP) {
+            ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+        }
+
+        wifi_config_t cfg = {0};
+        strncpy((char *)cfg.sta.ssid, s_sta_ssid, sizeof(cfg.sta.ssid) - 1);
+        strncpy((char *)cfg.sta.password, s_sta_pass, sizeof(cfg.sta.password) - 1);
+        cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+        cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
+        esp_err_t rc = esp_wifi_connect();
+        if (rc != ESP_OK) {
+            ESP_LOGW(TAG, "wifi_connect: %s (se reintentara)", esp_err_to_name(rc));
+        }
+
+        ESP_LOGI(TAG, "WiFi STA configurado por BLE: '%s'", s_sta_ssid);
+        return;
+    }
+}
+
+/* Puente de comandos para otras vias de entrada (BLE, etc.) */
+void cmd_process_json(const char *json)
+{
+    cJSON *root = cJSON_Parse(json);
+    if (root != NULL) {
+        handle_command(root);
+        cJSON_Delete(root);
     }
 }
 
@@ -516,6 +583,25 @@ static void state_task(void *arg)
             }
         }
 
+        /* escaneo wifi solicitado por la app (por BLE/WS) */
+        if (s_wifi_scan_requested && !s_wifi_scanning) {
+            s_wifi_scan_requested = false;
+            wifi_scan_config_t cfg = {0};
+            cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+            cfg.show_hidden = false;
+            cfg.scan_time.active.min = 120;
+            cfg.scan_time.active.max = 400;
+            esp_err_t rc = esp_wifi_scan_start(&cfg, false);
+            if (rc == ESP_OK) {
+                s_wifi_scanning = true;
+                ESP_LOGI(TAG, "Escaneo WiFi iniciado");
+            } else if (rc == ESP_ERR_WIFI_STATE) {
+                s_wifi_scan_requested = true; /* reintentar cuando haya radio libre */
+            } else {
+                ESP_LOGW(TAG, "scan_start: %s", esp_err_to_name(rc));
+            }
+        }
+
         if (now - last_broadcast >= 500000) { /* cada 500 ms */
             last_broadcast = now;
             char *state = build_state_json();
@@ -533,13 +619,115 @@ static void state_task(void *arg)
 /* WiFi                                                                */
 /* ------------------------------------------------------------------ */
 
+#define WIFI_SCAN_MAX 32
+
+/* Publica la lista de redes detectadas en el mismo formato JSON que el resto */
+static void wifi_scan_publish(void)
+{
+    uint16_t num = 0;
+    if (esp_wifi_scan_get_ap_num(&num) != ESP_OK) return;
+    if (num > WIFI_SCAN_MAX) num = WIFI_SCAN_MAX;
+
+    wifi_ap_record_t *recs = calloc(num, sizeof(wifi_ap_record_t));
+    if (!recs) return;
+    uint16_t got = num;
+    if (esp_wifi_scan_get_ap_records(&got, recs) != ESP_OK) {
+        free(recs);
+        return;
+    }
+    num = got;
+
+    char best_ssid[WIFI_SCAN_MAX][33];
+    int  best_rssi[WIFI_SCAN_MAX];
+    bool best_sec[WIFI_SCAN_MAX];
+    int  n = 0;
+
+    for (uint16_t i = 0; i < num; i++) {
+        const char *ssid = (const char *)recs[i].ssid;
+        if (ssid[0] == '\0') continue;
+
+        int j = 0;
+        for (; j < n; j++) {
+            if (strcmp(best_ssid[j], ssid) == 0) break;
+        }
+        if (j == n) {
+            if (n >= WIFI_SCAN_MAX) continue;
+            strncpy(best_ssid[n], ssid, 32);
+            best_ssid[n][32] = '\0';
+            best_rssi[n] = recs[i].rssi;
+            best_sec[n] = recs[i].authmode != WIFI_AUTH_OPEN;
+            n++;
+        } else if (recs[i].rssi > best_rssi[j]) {
+            best_rssi[j] = recs[i].rssi;
+            best_sec[j] = recs[i].authmode != WIFI_AUTH_OPEN;
+        }
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *nets = cJSON_AddArrayToObject(root, "nets");
+    for (int j = 0; j < n; j++) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "ssid", best_ssid[j]);
+        cJSON_AddNumberToObject(o, "rssi", best_rssi[j]);
+        cJSON_AddBoolToObject(o, "secured", best_sec[j]);
+        cJSON_AddItemToArray(nets, o);
+    }
+    cJSON_AddStringToObject(root, "type", "wifis");
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    free(recs);
+
+    if (out) {
+        ws_broadcast(out);
+        ESP_LOGI(TAG, "Escaneo WiFi: %d redes detectadas", n);
+        free(out);
+    }
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
+    if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+        s_wifi_scanning = false;
+        wifi_scan_publish();
+        return;
+    }
+
     if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         strncpy(s_sta_ip, esp_ip4addr_ntoa(&e->ip_info.ip, s_sta_ip, sizeof(s_sta_ip)), 15);
         ESP_LOGI(TAG, "AP+STA OK: IP STA = %s", s_sta_ip);
     }
+}
+
+static void sta_config_save(const char *ssid, const char *password)
+{
+    nvs_handle_t h;
+    if (nvs_open("fumitec", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_str(h, "sta_ssid", ssid);
+        nvs_set_str(h, "sta_pass", password ? password : "");
+        nvs_commit(h);
+        nvs_close(h);
+        ESP_LOGI(TAG, "STA guardado en NVS: '%s'", ssid);
+    }
+}
+
+static void sta_config_load(void)
+{
+    nvs_handle_t h;
+    s_sta_ssid[0] = '\0';
+    s_sta_pass[0] = '\0';
+    if (nvs_open("fumitec", NVS_READONLY, &h) == ESP_OK) {
+        size_t len = sizeof(s_sta_ssid);
+        if (nvs_get_str(h, "sta_ssid", s_sta_ssid, &len) != ESP_OK || s_sta_ssid[0] == '\0') {
+            s_sta_ssid[0] = '\0';
+        }
+        len = sizeof(s_sta_pass);
+        if (nvs_get_str(h, "sta_pass", s_sta_pass, &len) != ESP_OK) {
+            s_sta_pass[0] = '\0';
+        }
+        nvs_close(h);
+    }
+    s_sta_enabled = s_sta_ssid[0] != '\0';
 }
 
 static void wifi_setup(void)
@@ -548,16 +736,15 @@ static void wifi_setup(void)
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     esp_netif_t *ap_netif = esp_netif_create_default_wifi_ap();
+    esp_netif_create_default_wifi_sta();
 
-    bool sta_enabled = CONFIG_FUMITEC_STA_SSID[0] != '\0';
-    if (sta_enabled) {
-        esp_netif_create_default_wifi_sta();
-    }
+    sta_config_load();
 
     wifi_init_config_t wifi_cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&wifi_cfg));
 
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL));
 
     wifi_config_t config = {0};
 
@@ -570,18 +757,21 @@ static void wifi_setup(void)
     config.ap.authmode = open ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
     config.ap.max_connection = CONFIG_FUMITEC_AP_MAX_CONN;
 
-    wifi_mode_t mode = WIFI_MODE_AP;
+    wifi_mode_t mode = WIFI_MODE_APSTA;
 
-    if (sta_enabled) {
-        strncpy((char *)config.sta.ssid, CONFIG_FUMITEC_STA_SSID, sizeof(config.sta.ssid) - 1);
-        strncpy((char *)config.sta.password, CONFIG_FUMITEC_STA_PASSWORD, sizeof(config.sta.password) - 1);
+    if (s_sta_enabled) {
+        strncpy((char *)config.sta.ssid, s_sta_ssid, sizeof(config.sta.ssid) - 1);
+        strncpy((char *)config.sta.password, s_sta_pass, sizeof(config.sta.password) - 1);
         config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
         config.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
-        mode = WIFI_MODE_APSTA;
+        config.sta.bssid_set = false;
+        config.sta.channel = 0;
+        config.sta.sort_method = WIFI_CONNECT_AP_BY_SECURITY;
     }
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(mode));
-    ESP_ERROR_CHECK(esp_wifi_set_config(open ? WIFI_IF_AP : WIFI_IF_AP, &config));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &config));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &config));
     ESP_ERROR_CHECK(esp_wifi_start());
 
     /* Obtener IP del AP */
@@ -623,6 +813,7 @@ void app_main(void)
 
     wifi_setup();
     start_ws_server();
+    ble_gatt_init();
 
     xTaskCreatePinnedToCore(state_task, "state", 8192, NULL, 5, NULL, 1);
     ESP_LOGI(TAG, "Sistema iniciado. Conectate a la red '%s' y abre ws://%s:%d/ws",

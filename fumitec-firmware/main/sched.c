@@ -150,7 +150,7 @@ void sched_set_slot(int idx, const sched_slot_t *s)
     if (idx < 0 || idx >= SCHED_MAX_SLOTS || !s) return;
     if (s->duration > 3600) return; /* tope de 1 hora por disparo */
     if (s->hour > 23 || s->minute > 59) return;
-    if (s->channel > 1) return;
+    if (s->channel > 2) return;
     s_blob.slots[idx] = *s;
     slots_persist();
     ESP_LOGI(TAG, "Slot %d %s: dias=%02X %02d:%02d dur=%ds ch=%d",
@@ -204,15 +204,21 @@ void sched_evaluate(void (*fire)(int channel, int seconds))
 
     for (int i = 0; i < SCHED_MAX_SLOTS; i++) {
         const sched_slot_t *s = &s_blob.slots[i];
-        if (!s->active || s->channel > 1) continue;
+        if (!s->active || s->channel > 2) continue;
         if (!(s->weekday_mask & maskbit)) continue;
 
         uint32_t start = (uint32_t)s->hour * 3600u + (uint32_t)s->minute * 60u;
         if (sod >= start && sod < start + 61u && s->last_day != day) {
             s_blob.slots[i].last_day = day;
-            ESP_LOGI(TAG, "Disparo slot %d: %02d:%02d dur=%ds ch=%d",
-                     i, s->hour, s->minute, s->duration, s->channel + 1);
-            fire(s->channel, s->duration);
+            ESP_LOGI(TAG, "Disparo slot %d: %02d:%02d dur=%ds ch=%s",
+                     i, s->hour, s->minute, s->duration,
+                     s->channel == 2 ? "ambas" : (s->channel == 1 ? "B2" : "B1"));
+            if (s->channel == 2) {
+                fire(0, s->duration);
+                fire(1, s->duration);
+            } else {
+                fire(s->channel, s->duration);
+            }
         }
     }
 
