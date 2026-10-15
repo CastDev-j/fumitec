@@ -6,26 +6,25 @@ for (let i = 0; i < B64.length; i++) LOOKUP[B64[i]] = i;
 export function utf8ToBase64(str: string): string {
   const bytes: number[] = [];
   for (let i = 0; i < str.length; i++) {
-    let c = str.charCodeAt(i);
-    if (c < 0x80) {
-      bytes.push(c);
-    } else if (c < 0x800) {
-      bytes.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
-    } else if (c >= 0xd800 && c < 0xe000 && i + 1 < str.length) {
-      const c2 = str.charCodeAt(i + 1);
-      if (c2 >= 0xdc00 && c2 < 0xe000) {
-        i++;
-        const cp = 0x10000 + (((c & 0x3ff) << 10) | (c2 & 0x3ff));
-        bytes.push(
-          0xf0 | (cp >> 18),
-          0x80 | ((cp >> 12) & 0x3f),
-          0x80 | ((cp >> 6) & 0x3f),
-          0x80 | (cp & 0x3f)
-        );
-        continue;
-      }
+    /* codePointAt ya empareja los surrogados; un surrogado suelto devuelve su
+     * propio valor (< 0x10000) y se codifica en 3 bytes, como antes. */
+    const cp = str.codePointAt(i) as number;
+    if (cp > 0xffff) i++; /* consumio dos unidades UTF-16 */
+
+    if (cp < 0x80) {
+      bytes.push(cp);
+    } else if (cp < 0x800) {
+      bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp < 0x10000) {
+      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f)
+      );
     }
-    bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
   }
 
   let out = '';

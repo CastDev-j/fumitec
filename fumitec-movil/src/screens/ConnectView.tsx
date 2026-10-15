@@ -100,6 +100,18 @@ export default function ConnectView() {
               ))}
             </View>
           ) : null}
+
+          {/* Sin placa a mano: estado generado por el dispositivo simulado */}
+          <Pressable
+            onPress={() => b.startDemo()}
+            style={({ pressed }) => [styles.demoBtn, pressed && styles.devPressed]}
+            accessibilityRole="button"
+          >
+            <Text style={styles.demoLabel}>Probar sin la placa</Text>
+            <Text style={styles.demoSub}>
+              Abre la app con un dispositivo simulado que responde a los mismos comandos.
+            </Text>
+          </Pressable>
         </View>
       </ScrollView>
     </View>
@@ -233,5 +245,27 @@ const styles = StyleSheet.create({
     color: C.emerald,
     fontSize: 13,
     fontWeight: '600',
+  },
+  demoBtn: {
+    marginTop: 28,
+    alignSelf: 'stretch',
+    maxWidth: 380,
+    borderWidth: 1,
+    borderColor: W.w12,
+    borderRadius: 8,
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+  },
+  demoLabel: {
+    color: C.emeraldL,
+    fontSize: 14,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  demoSub: {
+    color: W.w46,
+    fontSize: 12,
+    marginTop: 4,
+    textAlign: 'center',
   },
 });

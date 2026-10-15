@@ -16,6 +16,7 @@
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
+#include "host/ble_att.h"
 #include "host/ble_gap.h"
 #include "host/util/util.h"
 #include "os/os_mbuf.h"
@@ -29,6 +30,62 @@
 #define BLE_MAX_CLIENTS 3
 
 extern void cmd_process_json(const char *json);
+
+/* ------------------------------------------------------------------ */
+/* Base64: react-native-ble-plx SIEMPRE envia/recibe base64            */
+/* ------------------------------------------------------------------ */
+
+static const char B64_TBL[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static int b64_val(char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+/* Decodifica base64 a texto plano. Devuelve longitud, o -1 si es invalido. */
+static int b64_decode(const char *in, char *out, int out_max)
+{
+    /* uint32_t es clave: con un int con signo, `acc << 6` desborda a partir
+     * del 6.o caracter (UB en C) y el resultado depende del compilador. */
+    uint32_t acc = 0;
+    int nbits = 0, n = 0;
+    for (const char *p = in; *p; p++) {
+        if (*p == '=') break;
+        int v = b64_val(*p);
+        if (v < 0) continue; /* salta espacios/nuevas lineas */
+        acc = (acc << 6) | (uint32_t)v;
+        nbits += 6;
+        if (nbits >= 8) {
+            nbits -= 8;
+            if (n >= out_max) return -1;
+            out[n++] = (char)((acc >> nbits) & 0xFF);
+        }
+    }
+    return n;
+}
+
+/* Codifica texto plano a base64. Devuelve longitud escrita. */
+static int b64_encode(const char *in, int in_len, char *out, int out_max)
+{
+    int n = 0;
+    for (int i = 0; i < in_len; i += 3) {
+        uint32_t b0 = (uint8_t)in[i];
+        uint32_t b1 = (i + 1 < in_len) ? (uint8_t)in[i + 1] : 0;
+        uint32_t b2 = (i + 2 < in_len) ? (uint8_t)in[i + 2] : 0;
+        if (n + 4 > out_max) break;
+        out[n++] = B64_TBL[(b0 >> 2) & 0x3F];
+        out[n++] = B64_TBL[((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F)];
+        out[n++] = (i + 1 < in_len) ? B64_TBL[((b1 & 0x0F) << 2) | ((b2 >> 6) & 0x03)] : '=';
+        out[n++] = (i + 2 < in_len) ? B64_TBL[b2 & 0x3F] : '=';
+    }
+    if (n < out_max) out[n] = '\0';
+    return n;
+}
 
 /* UUIDs 128-bit estilo Nordic UART (orden little-endian) */
 static const ble_uuid128_t s_service_uuid =
@@ -54,18 +111,52 @@ static struct {
 
 static void ble_broadcast_nowait(const char *json)
 {
+    /* react-native-ble-plx espera base64 en cada notificacion */
+    static char b64[BLE_BUF_MAX * 2];
+    int b64_len = b64_encode(json, (int)strlen(json), b64, (int)sizeof(b64));
+    if (b64_len <= 0) return;
+    b64[b64_len] = '\0';
+
+    size_t total = (size_t)b64_len;
+
     for (int i = 0; i < BLE_MAX_CLIENTS; i++) {
         if (!s_clients[i].active || !s_clients[i].subscribed) continue;
-        struct os_mbuf *om = ble_hs_mbuf_from_flat(json, (uint16_t)strlen(json));
-        if (om != NULL) {
-            ble_gatts_notify_custom(s_clients[i].conn_handle, s_tx_val_handle, om);
+
+        /* Usa el MTU real negociado: la app pide 256, pero si la negociacion
+         * falla puede quedar en 23, y un chunk fijo de 240 bytes se perderia.
+         * NimBLE no fragmenta; partimos en trozos de (MTU - 3) bytes. */
+        uint16_t mtu = ble_att_mtu(s_clients[i].conn_handle);
+        size_t chunk_max = (mtu > 3) ? (size_t)(mtu - 3) : 20;
+
+        size_t off = 0;
+        while (off < total) {
+            size_t chunk = total - off;
+            if (chunk > chunk_max) chunk = chunk_max;
+
+            struct os_mbuf *om = ble_hs_mbuf_from_flat(b64 + off, (uint16_t)chunk);
+            if (om == NULL) {
+                ESP_LOGE(BLE_TAG, "sin memoria para fragmento en off=%u", (unsigned)off);
+                break;
+            }
+            int rc = ble_gatts_notify_custom(s_clients[i].conn_handle, s_tx_val_handle, om);
+            if (rc != 0) {
+                ESP_LOGW(BLE_TAG, "notify fallo rc=%d off=%u/%u", rc, (unsigned)off, (unsigned)total);
+                /* El callee libera om en todas las rutas de error EXCEPTO el
+                 * early-return por notificaciones deshabilitadas (ENOTSUP).
+                 * Ahi hay que liberarlo a mano para no fugarlo. */
+                if (rc == BLE_HS_ENOTSUP) {
+                    os_mbuf_free_chain(om);
+                }
+                break;
+            }
+            off += chunk;
         }
     }
 }
 
 int ble_gatt_send(const char *json)
 {
-    /* Cache para la lectura directa de TX */
+    /* Cache para la lectura directa de TX (truncado al buffer) */
     uint16_t len = (uint16_t)strlen(json);
     if (len >= BLE_BUF_MAX) len = BLE_BUF_MAX - 1;
     memcpy(s_tx_cache, json, len);
@@ -84,12 +175,21 @@ static int gatt_chr_access(uint16_t conn_handle, uint16_t attr_handle,
 
     if (ctxt->op == BLE_ATT_OP_WRITE_REQ || ctxt->op == BLE_ATT_OP_WRITE_CMD) {
         static char rx_buf[BLE_BUF_MAX];
+        static char plain[BLE_BUF_MAX];
         if (ctxt->om != NULL) {
             uint16_t olen = OS_MBUF_PKTLEN(ctxt->om);
             if (olen >= BLE_BUF_MAX) olen = BLE_BUF_MAX - 1;
             ble_hs_mbuf_to_flat(ctxt->om, rx_buf, olen, &olen);
             rx_buf[olen] = '\0';
-            cmd_process_json(rx_buf);
+            /* react-native-ble-plx envia base64: el JSON va codificado */
+            int plen = b64_decode(rx_buf, plain, (int)sizeof(plain) - 1);
+            if (plen > 0) {
+                plain[plen] = '\0';
+                cmd_process_json(plain);
+            } else {
+                /* por si llegara texto plano (PWA Web Bluetooth) */
+                cmd_process_json(rx_buf);
+            }
         }
         return 0;
     }

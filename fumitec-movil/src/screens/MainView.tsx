@@ -15,9 +15,12 @@ import {
   WD_FULL,
   WD_ABBR,
   DUR_PRESETS,
+  fmtBytes,
   fmtDur,
-  fmtHhmm,
+  fmtMinOfDay,
+  fmtRssi,
   fmtTotal,
+  fmtUptime,
   command,
   emergency,
   scheduleDel,
@@ -25,7 +28,15 @@ import {
   scheduleSet,
   timer,
 } from '../protocol';
-import { C, W } from '../ui/theme';
+import {
+  SchedConfig,
+  DEFAULT_CFG,
+  configFromSlots,
+  timesFrom,
+  slotsFrom,
+  slotsOverCap,
+} from '../schedule';
+import { C, W, EM } from '../ui/theme';
 import SprayLogo from '../ui/SprayLogo';
 import { Btn, Chapter, Chip, Dot, Icon, Pill, Stepper, Toggle } from '../ui/controls';
 import { Modal } from '../ui/Modal';
@@ -53,78 +64,29 @@ const EMPTY: EspState = {
   heap: 0,
   synced: false,
   weekday: 0,
-  hhmm: 0,
+  minuteOfDay: -1,
   sta_ssid: '',
   sta_connected: false,
 };
 
-interface SchedConfig {
-  weekdays: number; // bit0=Lu … bit6=Do
-  startMin: number; // minutos desde medianoche del primer encendido
-  times: number; // 1..8 veces por día
-  duration: number; // segundos encendido por vez
-}
-
-const DEFAULT_CFG: SchedConfig = {
-  weekdays: 0x1f,
-  startMin: 6 * 60,
-  times: 2,
-  duration: 120,
-};
-
-function configFromSlots(slots: SchedSlot[]): SchedConfig | null {
-  const en = slots.filter((s) => s.enable);
-  if (en.length === 0) return null;
-  let weekdays = 0;
-  const byDay = new Array<number>(7).fill(0);
-  let startMin = 1440;
-  let duration = en[0].duration || 120;
-  en.forEach((s) => {
-    weekdays |= s.weekdays;
-    for (let d = 0; d < 7; d++) if (s.weekdays & (1 << d)) byDay[d]++;
-    const m = s.hour * 60 + s.minute;
-    if (m < startMin) startMin = m;
-    duration = s.duration;
-  });
-  const times = Math.min(8, Math.max(1, Math.max(...byDay)));
-  return { weekdays, startMin, times, duration };
-}
-
-function timesFrom(cfg: SchedConfig): number[] {
-  const n = Math.max(1, Math.min(8, cfg.times));
-  const window = 1440 - cfg.startMin;
-  const step = Math.max(1, Math.floor(window / n));
-  const out: number[] = [];
-  for (let i = 0; i < n; i++) out.push(Math.min(1439, cfg.startMin + i * step));
-  return out;
-}
-
-function slotsFrom(cfg: SchedConfig): SchedSlot[] {
-  const out: SchedSlot[] = [];
-  let idx = 0;
-  const t = timesFrom(cfg);
-  for (let d = 0; d < 7 && idx < 16; d++) {
-    if (!(cfg.weekdays & (1 << d))) continue;
-    for (const minute of t) {
-      if (idx >= 16) break;
-      out.push({
-        slot: idx++,
-        enable: true,
-        weekdays: 1 << d,
-        hour: Math.floor(minute / 60),
-        minute: minute % 60,
-        duration: cfg.duration,
-        channel: 3, // ambas salidas (firmware: ch=2 → ambas)
-      });
-    }
-  }
-  return out;
+/** Fila etiqueta/valor del panel de diagnostico. */
+function DataRow({ label, value, hint }: { label: string; value: string; hint?: string }) {
+  return (
+    <View style={styles.dataRow}>
+      <Text style={styles.dataLabel}>{label}</Text>
+      <View style={styles.dataRight}>
+        <Text style={styles.dataValue}>{value}</Text>
+        {hint ? <Text style={styles.dataHint}>{hint}</Text> : null}
+      </View>
+    </View>
+  );
 }
 
 export default function MainView() {
   const b = useBleSignal();
   const st = b.lastState ?? EMPTY;
   const [duration, setDuration] = useState(30);
+  const [demoSpeed, setDemoSpeed] = useState(1);
   const [slots, setSlots] = useState<SchedSlot[]>(b.lastSchedules?.slots ?? []);
   const [sched, setSched] = useState<SchedConfig>(() => {
     if (!b.lastSchedules?.slots) return DEFAULT_CFG;
@@ -153,30 +115,33 @@ export default function MainView() {
 
   const timeLabel =
     st.synced && st.weekday >= 1 && st.weekday <= 7
-      ? `${WD_FULL[st.weekday - 1]} ${fmtHhmm(st.hhmm)}`
+      ? `${WD_FULL[st.weekday - 1]} ${fmtMinOfDay(st.minuteOfDay)}`
       : '';
 
   const activeDays = [0, 1, 2, 3, 4, 5, 6].filter((d) => sched.weekdays & (1 << d)).length;
-  const overCap = activeDays * sched.times > 16;
-  const previewTimes = timesFrom(sched)
-    .map((m) => fmtHhmm(Math.floor(m / 60) * 100 + (m % 60)))
-    .join(' · ');
+  const overCap = slotsOverCap(sched);
+  const previewTimes = timesFrom(sched).map(fmtMinOfDay).join(' · ');
 
-  const saveSlots = () => {
+  const saveSlots = async () => {
     if (!online) {
       toast('ESP32 sin conexión', { kind: 'error' });
       return;
     }
+    /* Se borran los 16 slots y se reescriben en orden: la cola de escritura
+     * del transporte garantiza que ningun comando se adelante. */
+    const cmds: string[] = [];
+    for (let i = 0; i < 16; i++) cmds.push(scheduleDel(i));
+
     if (sched.weekdays === 0) {
-      for (let i = 0; i < 16; i++) b.send(scheduleDel(i));
-      b.send(scheduleList());
+      cmds.push(scheduleList());
+      await b.sendMany(cmds);
       toast('Programación desactivada');
       return;
     }
-    const gen = slotsFrom(sched);
-    for (let i = 0; i < 16; i++) b.send(scheduleDel(i));
-    gen.forEach((s) => b.send(scheduleSet(s)));
-    b.send(scheduleList());
+
+    slotsFrom(sched).forEach((s) => cmds.push(scheduleSet(s)));
+    cmds.push(scheduleList());
+    await b.sendMany(cmds);
     toast('Programación guardada', {
       desc: `${activeDays} día(s) × ${sched.times} veces · ${fmtDur(sched.duration)} c/u`,
       kind: 'success',
@@ -250,9 +215,15 @@ export default function MainView() {
           <View style={styles.headerRight}>
             <View style={styles.statusPill}>
               <Dot on={online} />
-              <Text style={styles.statusText}>{online ? 'En línea' : 'Sin conexión'}</Text>
+              <Text style={styles.statusText}>
+                {b.isDemo ? 'Demo' : online ? 'En línea' : 'Sin conexión'}
+              </Text>
             </View>
-            <Btn small label="Desconectar" onPress={() => b.disconnect()} />
+            <Btn
+              small
+              label={b.isDemo ? 'Salir del demo' : 'Desconectar'}
+              onPress={() => b.disconnect()}
+            />
           </View>
         </View>
 
@@ -408,9 +379,7 @@ export default function MainView() {
                 disabled={sched.startMin <= 0}
                 onPress={() => setSched((p) => ({ ...p, startMin: Math.max(0, p.startMin - 15) }))}
               />
-              <Text style={styles.durMono}>
-                {fmtHhmm(Math.floor(sched.startMin / 60) * 100 + (sched.startMin % 60))}
-              </Text>
+              <Text style={styles.durMono}>{fmtMinOfDay(sched.startMin)}</Text>
               <Stepper
                 name="plus"
                 disabled={sched.startMin >= 1439}
@@ -505,8 +474,58 @@ export default function MainView() {
           </View>
           {st.emergency ? (
             <Text style={styles.emergencyActive}>
-              Emergencia activa — agenda un horario o envía un comando para rearmar el sistema.
+              Emergencia activa — enciende una bomba o inicia un temporizador para rearmar el sistema.
             </Text>
+          ) : null}
+        </Chapter>
+
+        {/* 05 Dispositivo */}
+        <Chapter index="05" title="Dispositivo">
+          <DataRow
+            label="Modo de radio"
+            value={st.mode || '—'}
+            hint={b.isDemo ? 'simulado' : undefined}
+          />
+          <DataRow label="IP del punto de acceso" value={st.ap_ip || '—'} />
+          <DataRow
+            label="IP en el router"
+            value={st.sta_ip && st.sta_ip !== '0.0.0.0' ? st.sta_ip : 'sin conexión'}
+          />
+          <DataRow
+            label="Señal"
+            value={st.rssi <= -127 ? 'sin datos' : `${st.rssi} dBm`}
+            hint={st.rssi <= -127 ? undefined : fmtRssi(st.rssi)}
+          />
+          <DataRow label="Equipos en el punto de acceso" value={String(st.station_count)} />
+          <DataRow label="Encendido" value={fmtUptime(st.uptime_s)} />
+          <DataRow label="Memoria libre" value={fmtBytes(st.heap)} />
+
+          {b.isDemo ? (
+            <View style={styles.demoBox}>
+              <Text style={styles.demoTitle}>Modo demo</Text>
+              <Text style={styles.demoBody}>
+                No hay placa conectada: el estado lo genera un dispositivo simulado que responde
+                a los mismos comandos. Acelera el reloj para ver dispararse un horario sin esperar.
+              </Text>
+              <View style={styles.chipRow}>
+                <Chip
+                  label="Tiempo real"
+                  active={demoSpeed === 1}
+                  onPress={() => {
+                    b.setDemoSpeed(1);
+                    setDemoSpeed(1);
+                  }}
+                />
+                <Chip
+                  label="60× (1 min por segundo)"
+                  active={demoSpeed === 60}
+                  onPress={() => {
+                    b.setDemoSpeed(60);
+                    setDemoSpeed(60);
+                  }}
+                />
+              </View>
+            </View>
           ) : null}
         </Chapter>
 
@@ -818,6 +837,53 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: W.w10,
     paddingTop: 20,
+  },
+  /* dispositivo */
+  dataRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingVertical: 9,
+    borderBottomWidth: 1,
+    borderBottomColor: W.w8,
+  },
+  dataLabel: {
+    color: W.w46,
+    fontSize: 13,
+  },
+  dataRight: {
+    alignItems: 'flex-end',
+  },
+  dataValue: {
+    color: C.white,
+    fontSize: 14,
+    fontFamily: C.mono,
+  },
+  dataHint: {
+    color: W.w36,
+    fontSize: 11,
+    marginTop: 2,
+  },
+  demoBox: {
+    marginTop: 20,
+    borderWidth: 1,
+    borderColor: EM.border,
+    backgroundColor: EM.bg,
+    borderRadius: 8,
+    padding: 14,
+  },
+  demoTitle: {
+    color: C.emeraldL,
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  demoBody: {
+    color: W.w62,
+    fontSize: 12,
+    marginTop: 4,
+    lineHeight: 18,
   },
   /* footer */
   footer: {

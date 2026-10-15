@@ -36,6 +36,9 @@ yarn-error.*
 # typescript
 *.tsbuildinfo
 
+# salida de scripts/check-protocol.js
+.check/
+
 # generated native folders
 /ios
 /android

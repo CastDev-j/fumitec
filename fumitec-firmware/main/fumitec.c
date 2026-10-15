@@ -52,6 +52,14 @@
 #define RELAY_ACTIVE_HIGH 0
 #endif
 
+/* El LED de estado es un LED normal: no comparte la logica invertida del rele. */
+#define LED_ON_LEVEL  1
+#define LED_OFF_LEVEL 0
+
+/* Reintentos de conexion al router: 2 s, 4 s, 8 s, 16 s y luego cada 30 s. */
+#define STA_RETRY_MIN_MS 2000
+#define STA_RETRY_MAX_MS 30000
+
 /* ------------------------------------------------------------------ */
 /* Estado global del sistema                                          */
 /* ------------------------------------------------------------------ */
@@ -68,6 +76,25 @@ static bomba_t s_bomba[2];
 static bool      s_emergency = false;
 static SemaphoreHandle_t s_cli_mutex = NULL;
 static httpd_handle_t s_server = NULL;
+
+/* El estado de las bombas lo tocan tres tareas distintas (httpd, NimBLE y
+ * state_task). El mutex es recursivo para que las funciones pequeñas puedan
+ * tomar el candado aunque su llamador ya lo tenga. */
+static SemaphoreHandle_t s_state_mutex = NULL;
+
+static esp_timer_handle_t s_led_timer = NULL;
+static esp_timer_handle_t s_sta_retry_timer = NULL;
+static int s_sta_retry = 0;
+
+static void state_lock(void)
+{
+    if (s_state_mutex) xSemaphoreTakeRecursive(s_state_mutex, portMAX_DELAY);
+}
+
+static void state_unlock(void)
+{
+    if (s_state_mutex) xSemaphoreGiveRecursive(s_state_mutex);
+}
 
 static int  s_clients[WS_MAX_CLIENTS];
 static int  s_clients_used = 0;
@@ -86,6 +113,8 @@ static bool s_wifi_scanning       = false;
 
 static void sta_config_save(const char *ssid, const char *password);
 static void sta_config_load(void);
+static bool sta_is_connected(void);
+static void sta_retry_schedule(void);
 
 /* ------------------------------------------------------------------ */
 /* GPIO                                                                 */
@@ -97,28 +126,57 @@ static bool pump_off_level(void)
     return RELAY_ACTIVE_HIGH ? false : true;
 }
 
+static void led_set(bool on)
+{
+    gpio_set_level(GPIO_LED_STATUS, on ? LED_ON_LEVEL : LED_OFF_LEVEL);
+}
+
+static void led_timer_cb(void *arg)
+{
+    (void)arg;
+    led_set(false);
+}
+
+/* Destello corto y no bloqueante: se llama desde las tareas de httpd, BLE o
+ * estado, ninguna de las cuales puede quedarse esperando el LED. */
+static void led_blink(void)
+{
+    led_set(true);
+    if (s_led_timer) {
+        esp_timer_stop(s_led_timer); /* reinicia el destello si ya estaba encendido */
+        esp_timer_start_once(s_led_timer, 80 * 1000);
+    }
+}
+
 static void gpio_setup(void)
 {
     const int pins[3] = { GPIO_BOMBA_1, GPIO_BOMBA_2, GPIO_LED_STATUS };
     for (int i = 0; i < 3; i++) {
         gpio_reset_pin(pins[i]);
         gpio_set_direction(pins[i], GPIO_MODE_OUTPUT);
-        gpio_set_level(pins[i], pump_off_level()); /* rele en OFF; LED apagado */
+        gpio_set_level(pins[i], pump_off_level());
     }
+    /* El LED de estado es un LED normal (activo en alto): NO comparte la
+     * logica invertida de los relevadores, asi que se apaga aparte. */
+    led_set(false);
+
+    const esp_timer_create_args_t led_args = {
+        .callback = led_timer_cb,
+        .name = "led_blink",
+    };
+    esp_timer_create(&led_args, &s_led_timer);
+
     ESP_LOGI(TAG, "GPIO listos: B1=%d B2=%d LED=%d", GPIO_BOMBA_1, GPIO_BOMBA_2, GPIO_LED_STATUS);
 }
 
 static void pump_set(int ch, bool on)
 {
     if (ch < 0 || ch > 1) return;
+    state_lock();
     s_bomba[ch].on = on;
     int lvl = RELAY_ACTIVE_HIGH ? (on ? 1 : 0) : (on ? 0 : 1);
     gpio_set_level(ch == 0 ? GPIO_BOMBA_1 : GPIO_BOMBA_2, lvl);
-}
-
-static void led_blink(void)
-{
-    gpio_set_level(GPIO_LED_STATUS, 0);
+    state_unlock();
 }
 
 /* ------------------------------------------------------------------ */
@@ -163,15 +221,22 @@ static void ws_broadcast(const char *json)
         .len = strlen(json),
     };
 
+    /* Copia rapida de los fd y suelta el mutex: enviar (y, sobre todo, el
+     * broadcast por BLE) puede tardar, y no hay que bloquear a los demas. */
+    int fds[WS_MAX_CLIENTS];
+    int n = 0;
     xSemaphoreTake(s_cli_mutex, portMAX_DELAY);
     for (int i = 0; i < WS_MAX_CLIENTS; i++) {
-        if (!s_clients[i]) continue;
-        esp_err_t err = httpd_ws_send_data_async(s_server, s_clients[i], &frame, NULL, NULL);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "Falla al enviar a fd=%d (%s)", s_clients[i], esp_err_to_name(err));
-        }
+        if (s_clients[i]) fds[n++] = s_clients[i];
     }
     xSemaphoreGive(s_cli_mutex);
+
+    for (int i = 0; i < n; i++) {
+        esp_err_t err = httpd_ws_send_data_async(s_server, fds[i], &frame, NULL, NULL);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Falla al enviar a fd=%d (%s)", fds[i], esp_err_to_name(err));
+        }
+    }
 
     /* Replicar el mismo JSON por BLE a los clientes suscritos */
     ble_gatt_send(json);
@@ -225,21 +290,31 @@ static char *build_state_json(void)
 
     int64_t now = esp_timer_get_time();
 
+    /* Foto consistente del estado: se lee bajo el mutex y se serializa fuera. */
+    state_lock();
+    bool ch1_on = s_bomba[0].on;
+    bool ch2_on = s_bomba[1].on;
+    bool timed1 = s_bomba[0].timed;
+    bool timed2 = s_bomba[1].timed;
+    bool emergency = s_emergency;
+    int t1_total = s_bomba[0].total_s;
+    int t2_total = s_bomba[1].total_s;
     int t1_rem = 0, t2_rem = 0;
-    if (s_bomba[0].timed) { t1_rem = (int)((s_bomba[0].end_us - now) / 1000000); if (t1_rem < 0) t1_rem = 0; }
-    if (s_bomba[1].timed) { t2_rem = (int)((s_bomba[1].end_us - now) / 1000000); if (t2_rem < 0) t2_rem = 0; }
+    if (timed1) { t1_rem = (int)((s_bomba[0].end_us - now) / 1000000); if (t1_rem < 0) t1_rem = 0; }
+    if (timed2) { t2_rem = (int)((s_bomba[1].end_us - now) / 1000000); if (t2_rem < 0) t2_rem = 0; }
+    state_unlock();
 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "state");
-    cJSON_AddBoolToObject(root,  "ch1", s_bomba[0].on);
-    cJSON_AddBoolToObject(root,  "ch2", s_bomba[1].on);
+    cJSON_AddBoolToObject(root,  "ch1", ch1_on);
+    cJSON_AddBoolToObject(root,  "ch2", ch2_on);
     cJSON_AddNumberToObject(root, "timer1_rem", t1_rem);
     cJSON_AddNumberToObject(root, "timer2_rem", t2_rem);
-    cJSON_AddNumberToObject(root, "timer1_total", s_bomba[0].total_s);
-    cJSON_AddNumberToObject(root, "timer2_total", s_bomba[1].total_s);
-    cJSON_AddBoolToObject(root, "timed1", s_bomba[0].timed);
-    cJSON_AddBoolToObject(root, "timed2", s_bomba[1].timed);
-    cJSON_AddBoolToObject(root, "emergency", s_emergency);
+    cJSON_AddNumberToObject(root, "timer1_total", t1_total);
+    cJSON_AddNumberToObject(root, "timer2_total", t2_total);
+    cJSON_AddBoolToObject(root, "timed1", timed1);
+    cJSON_AddBoolToObject(root, "timed2", timed2);
+    cJSON_AddBoolToObject(root, "emergency", emergency);
     cJSON_AddStringToObject(root, "mode", wifi_mode_str());
     cJSON_AddStringToObject(root, "ssid", s_ap_ssid);
     cJSON_AddStringToObject(root, "ap_ip", s_ap_ip);
@@ -250,6 +325,7 @@ static char *build_state_json(void)
     cJSON_AddNumberToObject(root, "heap", esp_get_free_heap_size());
     cJSON_AddBoolToObject(root, "synced", sched_time_known());
     cJSON_AddNumberToObject(root, "weekday", sched_weekday());
+    /* OJO: `hhmm` son minutos desde medianoche (0..1439), NO digitos HHMM. */
     cJSON_AddNumberToObject(root, "hhmm", sched_hhmm());
 
     wifi_ap_record_t sta_ap;
@@ -268,28 +344,34 @@ static char *build_state_json(void)
 
 static void start_timer(int ch, int seconds)
 {
-    if (seconds <= 0) return;
+    if (ch < 0 || ch > 1 || seconds <= 0) return;
+    state_lock();
     s_bomba[ch].end_us = esp_timer_get_time() + (int64_t)seconds * 1000000LL;
     s_bomba[ch].total_s = seconds;
     s_bomba[ch].timed = true;
     pump_set(ch, true);
+    state_unlock();
     ESP_LOGI(TAG, "Bomba %d temporizada %d s", ch + 1, seconds);
 }
 
 static void stop_channel(int ch)
 {
     if (ch < 0 || ch > 1) return;
+    state_lock();
     s_bomba[ch].timed = false;
     s_bomba[ch].end_us = 0;
     s_bomba[ch].total_s = 0;
     pump_set(ch, false);
+    state_unlock();
     ESP_LOGI(TAG, "Bomba %d apagada", ch + 1);
 }
 
 static void emergency_stop(void)
 {
+    state_lock();
     s_emergency = true;
     for (int ch = 0; ch < 2; ch++) stop_channel(ch);
+    state_unlock();
     ESP_LOGW(TAG, "PARO DE EMERGENCIA activado");
 }
 
@@ -315,7 +397,9 @@ static void handle_command(const cJSON *root)
         int ch = (int)c->valueint - 1;
         if (ch != 0 && ch != 1) return;
 
+        state_lock();
         s_emergency = false;
+        state_unlock();
 
         if (cJSON_IsString(a) && strcmp(a->valuestring, "on") == 0) {
             stop_channel(ch);
@@ -334,7 +418,9 @@ static void handle_command(const cJSON *root)
         int ch = (int)c->valueint - 1;
         if (ch != 0 && ch != 1) return;
 
+        state_lock();
         s_emergency = false;
+        state_unlock();
         start_timer(ch, (int)d->valueint);
         return;
     }
@@ -406,6 +492,10 @@ static void handle_command(const cJSON *root)
         snprintf(s_sta_pass, sizeof(s_sta_pass), "%s", pass);
         s_sta_enabled = true;
 
+        /* Corta cualquier reintento pendiente para no pisar este intento. */
+        s_sta_retry = 0;
+        if (s_sta_retry_timer) esp_timer_stop(s_sta_retry_timer);
+
         wifi_mode_t mode;
         if (esp_wifi_get_mode(&mode) == ESP_OK && mode == WIFI_MODE_AP) {
             ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
@@ -416,10 +506,21 @@ static void handle_command(const cJSON *root)
         strncpy((char *)cfg.sta.password, s_sta_pass, sizeof(cfg.sta.password) - 1);
         cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
         cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+        cfg.sta.bssid_set = false;
+        cfg.sta.channel = 0;
+        cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SECURITY;
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
+
+        /* Si ya estaba asociado a otra red hay que soltarla antes. El evento de
+         * desconexion reprogramara un reintento, pero este connect inmediato
+         * suele ganar la carrera y sta_retry_cb no hace nada si ya conecto. */
+        if (sta_is_connected()) {
+            esp_wifi_disconnect();
+        }
         esp_err_t rc = esp_wifi_connect();
         if (rc != ESP_OK) {
             ESP_LOGW(TAG, "wifi_connect: %s (se reintentara)", esp_err_to_name(rc));
+            sta_retry_schedule();
         }
 
         ESP_LOGI(TAG, "WiFi STA configurado por BLE: '%s'", s_sta_ssid);
@@ -434,6 +535,7 @@ void cmd_process_json(const char *json)
     if (root != NULL) {
         handle_command(root);
         cJSON_Delete(root);
+        led_blink();
     }
 }
 
@@ -566,6 +668,7 @@ static void state_task(void *arg)
         int64_t now = esp_timer_get_time();
 
         /* apagar bombas cuyos temporizadores vencieron */
+        state_lock();
         for (int ch = 0; ch < 2; ch++) {
             if (s_bomba[ch].timed && now >= s_bomba[ch].end_us) {
                 ESP_LOGI(TAG, "Bomba %d: tiempo cumplido, apagando", ch + 1);
@@ -574,11 +677,15 @@ static void state_task(void *arg)
                 pump_set(ch, false);
             }
         }
+        state_unlock();
 
         /* programador: evaluar una vez por segundo */
         if (now - last_sched_check >= 1000000) {
             last_sched_check = now;
-            if (!s_emergency) {
+            state_lock();
+            bool emergency = s_emergency;
+            state_unlock();
+            if (!emergency) {
                 sched_evaluate(start_timer);
             }
         }
@@ -637,10 +744,13 @@ static void wifi_scan_publish(void)
     }
     num = got;
 
-    char best_ssid[WIFI_SCAN_MAX][33];
-    int  best_rssi[WIFI_SCAN_MAX];
-    bool best_sec[WIFI_SCAN_MAX];
-    int  n = 0;
+    /* Arrays static: se publican desde la tarea de eventos, de una en una
+     * (s_wifi_scanning evita solapes), asi que no hay reentrada. static evita
+     * mas de 1 KB en la pila del manejador de eventos (2304 B por defecto). */
+    static char best_ssid[WIFI_SCAN_MAX][33];
+    static int  best_rssi[WIFI_SCAN_MAX];
+    static bool best_sec[WIFI_SCAN_MAX];
+    int n = 0;
 
     for (uint16_t i = 0; i < num; i++) {
         const char *ssid = (const char *)recs[i].ssid;
@@ -684,17 +794,62 @@ static void wifi_scan_publish(void)
     }
 }
 
+/* ¿El modo STA esta asociado a un router ahora mismo? */
+static bool sta_is_connected(void)
+{
+    wifi_ap_record_t ap;
+    return s_sta_enabled && esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
+}
+
+static void sta_retry_cb(void *arg)
+{
+    (void)arg;
+    if (!s_sta_enabled) return;
+    if (sta_is_connected()) {
+        s_sta_retry = 0;
+        return;
+    }
+    esp_err_t rc = esp_wifi_connect();
+    if (rc != ESP_OK) {
+        ESP_LOGW(TAG, "reintento STA: %s", esp_err_to_name(rc));
+    }
+}
+
+/* 2 s, 4 s, 8 s, 16 s y a partir de ahi cada 30 s. */
+static void sta_retry_schedule(void)
+{
+    if (!s_sta_retry_timer || !s_sta_enabled) return;
+    int delay_ms = STA_RETRY_MIN_MS << (s_sta_retry < 4 ? s_sta_retry : 4);
+    if (delay_ms > STA_RETRY_MAX_MS) delay_ms = STA_RETRY_MAX_MS;
+    s_sta_retry++;
+    esp_timer_stop(s_sta_retry_timer);
+    esp_timer_start_once(s_sta_retry_timer, (uint64_t)delay_ms * 1000);
+    ESP_LOGI(TAG, "Reintento de WiFi en %d s", delay_ms / 1000);
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
+    (void)arg;
+
     if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
         s_wifi_scanning = false;
         wifi_scan_publish();
         return;
     }
 
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_event_sta_disconnected_t *e = (wifi_event_sta_disconnected_t *)data;
+        strncpy(s_sta_ip, "0.0.0.0", sizeof(s_sta_ip) - 1);
+        ESP_LOGW(TAG, "STA desconectado (razon %d), se reintentara", e->reason);
+        sta_retry_schedule();
+        return;
+    }
+
     if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         strncpy(s_sta_ip, esp_ip4addr_ntoa(&e->ip_info.ip, s_sta_ip, sizeof(s_sta_ip)), 15);
+        s_sta_retry = 0;
+        if (s_sta_retry_timer) esp_timer_stop(s_sta_retry_timer);
         ESP_LOGI(TAG, "AP+STA OK: IP STA = %s", s_sta_ip);
     }
 }
@@ -746,33 +901,53 @@ static void wifi_setup(void)
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL));
 
-    wifi_config_t config = {0};
+    const esp_timer_create_args_t sta_args = {
+        .callback = sta_retry_cb,
+        .name = "sta_retry",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&sta_args, &s_sta_retry_timer));
 
-    /* Punto de acceso FumiTec */
+    /* ATENCION: wifi_config_t es una union. AP y STA comparten la MISMA
+     * memoria, asi que una unica variable que se rellena dos veces termina
+     * enviando el config STA como si fuera el del AP. Se usan dos. */
+    wifi_config_t ap_cfg = {0};
+    wifi_config_t sta_cfg = {0};
+
     bool open = strlen(CONFIG_FUMITEC_AP_PASSWORD) < 8;
-    strncpy((char *)config.ap.ssid, CONFIG_FUMITEC_AP_SSID, sizeof(config.ap.ssid) - 1);
-    if (!open) strncpy((char *)config.ap.password, CONFIG_FUMITEC_AP_PASSWORD, sizeof(config.ap.password) - 1);
-    config.ap.ssid_len = strlen(CONFIG_FUMITEC_AP_SSID);
-    config.ap.channel = CONFIG_FUMITEC_AP_CHANNEL;
-    config.ap.authmode = open ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
-    config.ap.max_connection = CONFIG_FUMITEC_AP_MAX_CONN;
-
-    wifi_mode_t mode = WIFI_MODE_APSTA;
+    strncpy((char *)ap_cfg.ap.ssid, CONFIG_FUMITEC_AP_SSID, sizeof(ap_cfg.ap.ssid) - 1);
+    if (!open) strncpy((char *)ap_cfg.ap.password, CONFIG_FUMITEC_AP_PASSWORD, sizeof(ap_cfg.ap.password) - 1);
+    ap_cfg.ap.ssid_len = strlen(CONFIG_FUMITEC_AP_SSID);
+    ap_cfg.ap.channel = CONFIG_FUMITEC_AP_CHANNEL;
+    ap_cfg.ap.authmode = open ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
+    ap_cfg.ap.max_connection = CONFIG_FUMITEC_AP_MAX_CONN;
 
     if (s_sta_enabled) {
-        strncpy((char *)config.sta.ssid, s_sta_ssid, sizeof(config.sta.ssid) - 1);
-        strncpy((char *)config.sta.password, s_sta_pass, sizeof(config.sta.password) - 1);
-        config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-        config.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
-        config.sta.bssid_set = false;
-        config.sta.channel = 0;
-        config.sta.sort_method = WIFI_CONNECT_AP_BY_SECURITY;
+        strncpy((char *)sta_cfg.sta.ssid, s_sta_ssid, sizeof(sta_cfg.sta.ssid) - 1);
+        strncpy((char *)sta_cfg.sta.password, s_sta_pass, sizeof(sta_cfg.sta.password) - 1);
+        sta_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+        sta_cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+        sta_cfg.sta.bssid_set = false;
+        sta_cfg.sta.channel = 0;
+        sta_cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SECURITY;
     }
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(mode));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &config));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &config));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(s_sta_enabled ? WIFI_MODE_APSTA : WIFI_MODE_AP));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
+    if (s_sta_enabled) {
+        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
+    }
     ESP_ERROR_CHECK(esp_wifi_start());
+
+    /* Las credenciales STA guardadas en NVS no se aplican solas: hay que
+     * llamar a esp_wifi_connect(). Antes esto no se hacia y tras un reinicio
+     * la ESP32 nunca volvia a asociarse al router. */
+    if (s_sta_enabled) {
+        esp_err_t rc = esp_wifi_connect();
+        if (rc != ESP_OK) {
+            ESP_LOGW(TAG, "wifi_connect inicial: %s (se reintentara)", esp_err_to_name(rc));
+            sta_retry_schedule();
+        }
+    }
 
     /* Obtener IP del AP */
     esp_netif_ip_info_t ip_info;
@@ -801,15 +976,21 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
 
-    gpio_setup();
-
-    sched_init();
+    s_state_mutex = xSemaphoreCreateRecursiveMutex();
+    if (!s_state_mutex) {
+        ESP_LOGE(TAG, "No se pudo crear mutex de estado");
+        return;
+    }
 
     s_cli_mutex = xSemaphoreCreateMutex();
     if (!s_cli_mutex) {
-        ESP_LOGE(TAG, "No se pudo crear mutex");
+        ESP_LOGE(TAG, "No se pudo crear mutex de clientes");
         return;
     }
+
+    gpio_setup();
+
+    sched_init();
 
     wifi_setup();
     start_ws_server();

@@ -18,8 +18,12 @@ export interface EspState {
   uptime_s: number;
   heap: number;
   synced: boolean;
+  /** Día local: 1 = lunes … 7 = domingo. 0 si el reloj aún no está sincronizado. */
   weekday: number;
-  hhmm: number;
+  /** Minutos transcurridos desde la medianoche local (0..1439), -1 si el reloj
+   *  no está sincronizado. En el cable el firmware lo envía como `hhmm`, que es
+   *  un nombre engañoso: son minutos del día, no dígitos HHMM. */
+  minuteOfDay: number;
   sta_ssid?: string;
   sta_connected?: boolean;
 }
@@ -64,16 +68,23 @@ export function isWifis(m: RelayMessage): m is WifiList {
   return m.type === 'wifis';
 }
 
+/** Traduce el `state` del cable al modelo con unidades explícitas. */
+function normalizeState(o: any): EspState {
+  const { hhmm, ...rest } = o;
+  return {
+    ...rest,
+    type: 'state',
+    minuteOfDay: typeof hhmm === 'number' ? hhmm : -1,
+  } as EspState;
+}
+
 export function parseMessage(raw: string): RelayMessage | null {
   try {
     const obj = JSON.parse(raw);
-    if (
-      obj &&
-      typeof obj === 'object' &&
-      (obj.type === 'state' || obj.type === 'schedules' || obj.type === 'wifis')
-    ) {
-      return obj;
-    }
+    if (!obj || typeof obj !== 'object') return null;
+    if (obj.type === 'state') return normalizeState(obj);
+    if (obj.type === 'schedules') return obj as ScheduleList;
+    if (obj.type === 'wifis') return obj as WifiList;
   } catch {
     /* noop */
   }
@@ -145,9 +156,44 @@ export function fmtDur(s: number): string {
   return `${s} s`;
 }
 
-export function fmtHhmm(hhmm: number): string {
-  if (hhmm <= 0) return '--:--';
-  const h = Math.floor(hhmm / 100);
-  const m = hhmm % 100;
+/** Hora local a partir de minutos desde medianoche. -1 = reloj sin sincronizar. */
+export function fmtMinOfDay(min: number): string {
+  if (!Number.isFinite(min) || min < 0) return '--:--';
+  const h = Math.floor(min / 60) % 24;
+  const m = Math.floor(min % 60);
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+/** Minutos desde medianoche -> "HHMM" (formato que ya usa el redondeo de 15 min). */
+export function hhmmFromMin(min: number): number {
+  return Math.floor(min / 60) * 100 + (min % 60);
+}
+
+/** Segundos de encendido -> "2 d 3 h 05 min". */
+export function fmtUptime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '—';
+  const d = Math.floor(seconds / 86400);
+  const h = Math.floor((seconds % 86400) / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  if (d > 0) return `${d} d ${h} h`;
+  if (h > 0) return `${h} h ${String(m).padStart(2, '0')} min`;
+  if (m > 0) return `${m} min`;
+  return `${Math.floor(seconds)} s`;
+}
+
+/** Bytes de memoria libre -> "142 kB". */
+export function fmtBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '—';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} kB`;
+  return `${bytes} B`;
+}
+
+/** RSSI -> "buena señal" / "débil" … para no mostrar solo un número crudo. */
+export function fmtRssi(rssi: number): string {
+  if (!Number.isFinite(rssi) || rssi <= -127) return 'sin datos';
+  if (rssi >= -55) return 'excelente';
+  if (rssi >= -67) return 'buena';
+  if (rssi >= -75) return 'regular';
+  return 'débil';
 }
